@@ -5,10 +5,10 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setup(
     name="celery-chain-router",
-    version="0.1.0",
+    version="0.2.0",
     author="Petrit Avdylaj",
     author_email="petritavd@gmail.com",
-    description="A chain-based task router for Celery",
+    description="A Celery router that uses consistent hashing for data locality",
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/petritavd/celery-chain-router",

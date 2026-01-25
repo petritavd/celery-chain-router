@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "celery-chain-router"
-version = "0.1.0"
-description = "A Celery router that uses permutation chains for task distribution"
+version = "0.2.0"
+description = "A Celery router that uses consistent hashing for data locality"
 readme = "README.md"
 requires-python = ">=3.6"
 license = "MIT"

@@ -1,53 +1,45 @@
 # Celery Chain Router
 
-A Celery router that uses permutation chains for efficient task distribution across workers.
+A Celery router that uses consistent hashing for intelligent task distribution across workers.
 
 ## Overview
 
-The Chain Router provides a sophisticated way to distribute Celery tasks among workers using a deterministic permutation-based algorithm. This approach ensures:
+The Chain Router provides data locality for Celery tasks by routing tasks with the same routing key to the same worker. This is achieved using consistent hashing with virtual nodes, a proven algorithm used by systems like Redis Cluster and Cassandra.
 
-- **Task Affinity**: Related tasks are more likely to be processed by the same worker
-- **Data Locality**: Improves cache efficiency by routing related computations together
-- **Balanced Distribution**: Tasks are evenly distributed across all available workers
-- **Worker Discovery**: Automatically tracks worker availability
+### Key Features
 
-## Why Use Chain Router Instead of Default Routing?
+- **Data Locality**: Tasks with the same routing key always go to the same worker
+- **Consistent Hashing**: Industry-standard algorithm for distributed routing
+- **Graceful Scaling**: Adding/removing workers only redistributes ~1/N of tasks
+- **Flexible Routing Keys**: Route by kwarg name, custom function, or first argument
+- **Worker Discovery**: Automatically tracks worker availability via Celery signals
 
-Celery's default routing uses a simple round-robin approach or random distribution, which can lead to several inefficiencies:
+## Why Use Chain Router?
 
-### 1. Improved Data Locality
+Celery's default routing distributes tasks randomly or round-robin, which can lead to inefficiencies when tasks operate on related data.
 
-**Default Celery**: Tasks operating on the same data may be randomly distributed across workers, causing redundant data loading.
+### Data Locality Benefits
 
-**Chain Router**: Similar tasks (based on arguments) are routed to the same worker, significantly reducing:
-- Memory usage when processing related data
-- Network I/O for data transfers between tasks
-- Cache misses when processing sequential operations
+Consider processing customer orders:
 
-### 2. Deterministic But Balanced Distribution
+```python
+# Without Chain Router: tasks go to random workers
+process_order.delay(order_id="o1", customer_id="c123")  # -> worker1
+process_order.delay(order_id="o2", customer_id="c123")  # -> worker3
+send_receipt.delay(customer_id="c123")                   # -> worker2
+# Customer data loaded 3 times on 3 different workers
 
-**Default Celery**: Round-robin is deterministic but ignores task relationships. Random routing breaks determinism.
+# With Chain Router: same customer -> same worker
+process_order.delay(order_id="o1", customer_id="c123")  # -> worker1
+process_order.delay(order_id="o2", customer_id="c123")  # -> worker1
+send_receipt.delay(customer_id="c123")                   # -> worker1
+# Customer data loaded once, reused from cache
+```
 
-**Chain Router**: Provides both deterministic routing *and* respects data relationships, ensuring:
-- Consistent routing across application restarts
-- Predictable performance characteristics
-- Natural load balancing without explicit configuration
-
-### 3. Workload-Aware Scaling
-
-**Default Celery**: Adding/removing workers disrupts task distribution patterns.
-
-**Chain Router**: Worker positions in the permutation space adapt gracefully when scaling:
-- New workers receive a fair portion of the workload
-- When workers are removed, their tasks are redistributed intelligently
-- Workers can be added/removed without redistributing all tasks
-
-### 4. Performance Gains
-
-In benchmarks, systems using chain-based routing have shown:
-- Up to 30% reduction in total processing time for related tasks
-- Significantly lower memory usage when processing large datasets
-- Reduced network traffic between workers and data sources
+This reduces:
+- Memory usage (no duplicate data loading)
+- Network I/O (data stays local)
+- Cache misses (related work uses same cache)
 
 ## Installation
 
@@ -61,36 +53,109 @@ pip install celery-chain-router
 from celery import Celery
 from celery_chain_router import ChainRouter
 
-# Create your Celery app
-app = Celery('myapp')
-app.conf.update(
-    broker_url='redis://localhost:6379/0',
-    result_backend='redis://localhost:6379/0',
-)
+app = Celery('myapp', broker='redis://localhost:6379/0')
 
-# Create and configure the ChainRouter
-router = ChainRouter(universe_size=1000)
+# Route tasks by customer_id kwarg
+router = ChainRouter(routing_key='customer_id')
 
-# Register worker queues
+# Register your workers
 router.register_worker("worker1")
 router.register_worker("worker2")
 router.register_worker("worker3")
 
-# Use the router for task routing
+# Use the router
 app.conf.task_routes = router
 
-# Define your tasks as usual
 @app.task
-def my_task(x, y):
-    return x + y
+def process_order(order_id, customer_id):
+    # All tasks with same customer_id go to same worker
+    pass
 
-# The task will be intelligently routed based on the chain algorithm
-result = my_task.delay(1, 2)
+@app.task
+def send_notification(customer_id, message):
+    # Also routed by customer_id
+    pass
+```
+
+## Configuration Options
+
+### Route by Keyword Argument
+
+The simplest option - specify which kwarg to use as the routing key:
+
+```python
+router = ChainRouter(routing_key='customer_id')
+
+# These go to the same worker:
+task.delay(data="x", customer_id="c123")
+task.delay(data="y", customer_id="c123")
+```
+
+### Route by Custom Function
+
+For complex routing logic, provide a function that extracts the key:
+
+```python
+def extract_key(task_name, args, kwargs):
+    if task_name.startswith('customer.'):
+        return kwargs.get('customer_id')
+    elif task_name.startswith('order.'):
+        return kwargs.get('order_id')
+    return None  # Fall back to default routing
+
+router = ChainRouter(routing_key_extractor=extract_key)
+```
+
+### Default Behavior
+
+If no routing key is configured:
+1. Uses the first positional argument as the key
+2. Falls back to task name only (all instances of a task go to same worker)
+
+### All Parameters
+
+```python
+router = ChainRouter(
+    routing_key='customer_id',           # Kwarg name to route by
+    routing_key_extractor=my_function,   # Custom extraction function
+    virtual_nodes=150,                   # Virtual nodes per worker (default: 150)
+    persistent_file='~/.workers.json',   # File to persist worker positions
+    reset_persistent=False,              # Reset persisted state on init
+)
+```
+
+## How It Works
+
+### Consistent Hashing
+
+1. Each worker is assigned multiple positions on a hash ring (virtual nodes)
+2. Tasks are hashed based on their routing key
+3. The task is routed to the nearest worker position (clockwise) on the ring
+
+This ensures:
+- **Consistency**: Same key always maps to same worker
+- **Balance**: Virtual nodes distribute load evenly
+- **Stability**: Adding a worker only moves ~1/N of existing keys
+
+### Worker Scaling
+
+When you add or remove workers:
+
+```python
+# Start with 2 workers
+router.register_worker("worker1")
+router.register_worker("worker2")
+
+# Add a third worker
+router.register_worker("worker3")
+# Only ~33% of keys are redistributed (ideal is 1/3)
+
+# Remove a worker
+router.unregister_worker("worker2")
+# Only worker2's keys are redistributed
 ```
 
 ## Running the Example
-
-The package includes a complete example that demonstrates the chain router's capabilities:
 
 1. Start Redis:
    ```bash
@@ -109,36 +174,36 @@ The package includes a complete example that demonstrates the chain router's cap
    python -m celery_chain_router.examples.simple_example
    ```
 
-## How It Works
-
-The Chain Router works by:
-
-1. Creating a deterministic permutation of a numerical universe
-2. Hashing tasks to map them to positions in this universe
-3. Assigning workers to positions in the same universe
-4. Routing tasks to workers based on their proximity in the permutation chain
-
-This approach ensures that similar tasks (with similar inputs) are routed to the same worker, improving data locality and cache efficiency.
-
 ## Ideal Use Cases
 
-Chain Router excels in scenarios where:
+Chain Router excels when:
 
-- Tasks frequently operate on related data
-- Data loading has significant overhead
-- Worker caching can improve performance
-- Predictable routing is desirable
-- Processing involves sequential operations on the same dataset
+- Tasks frequently operate on the same entity (customer, order, document)
+- Loading data has significant overhead
+- Worker-local caching improves performance
+- You need predictable, consistent routing
 
-## Configuration Options
+## Utilities
 
-- `universe_size`: Size of the permutation universe (default: 10000)
-- `seed`: Random seed for deterministic permutation (default: 42)
-- `persistent_file`: Path to file for persisting worker positions
-- `reset_persistent`: Whether to reset worker positions on initialization
+The package includes utilities for testing and analysis:
+
+```python
+from celery_chain_router.utils import (
+    simulate_task_distribution,
+    analyze_routing_consistency,
+    analyze_worker_scaling,
+    get_key_distribution,
+)
+
+# Check distribution balance
+stats = simulate_task_distribution(router, num_tasks=1000)
+print(stats['worker_counts'])
+
+# Verify routing is consistent
+result = analyze_routing_consistency(router, routing_keys=['a', 'b', 'c'])
+print(result['is_consistent'])  # True
+```
 
 ## License
 
 MIT License - See LICENSE file for details.
-
-
